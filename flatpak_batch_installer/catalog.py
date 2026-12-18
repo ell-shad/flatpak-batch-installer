@@ -2,7 +2,9 @@
 
 import json
 import math
+import os
 import re
+import tempfile
 
 from .models import App
 
@@ -10,7 +12,16 @@ from .models import App
 # allows alphanumeric, dot, underscore, or hyphen characters.
 _APP_ID_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]*$')
 
+#: Maximum accepted length of one app ID.
+MAX_APP_ID_LENGTH = 255
+
+#: Maximum accepted selection file size (bytes) and entry count.
+MAX_SELECTION_BYTES = 1024 * 1024
+MAX_SELECTION_ENTRIES = 10000
+
 #: Map of app-ID prefixes to human-readable category names.
+#: NOTE: prefix guessing is legacy behaviour kept for Python parity; the
+#: Rust rewrite uses authoritative AppStream categories.
 CATEGORY_MAP: dict[str, str] = {
     "org.gnome.": "GNOME",
     "org.kde.": "KDE",
@@ -25,6 +36,15 @@ CATEGORY_MAP: dict[str, str] = {
 }
 
 
+def is_valid_app_id(app_id: str) -> bool:
+    """Return True when ``app_id`` is an acceptable Flatpak app ID."""
+    if not isinstance(app_id, str) or not app_id:
+        return False
+    if len(app_id) > MAX_APP_ID_LENGTH:
+        return False
+    return bool(_APP_ID_RE.match(app_id))
+
+
 def _categorize(app_id: str) -> str:
     """Return a category name for an app ID, or 'Other'."""
     for prefix, category in CATEGORY_MAP.items():
@@ -34,7 +54,11 @@ def _categorize(app_id: str) -> str:
 
 
 def parse_remote_ls(output: str) -> list[App]:
-    """Parse ``flatpak remote-ls --columns=application,name,description``."""
+    """Parse ``flatpak remote-ls --columns=application,name,description``.
+
+    Rows with invalid app IDs are skipped (same validation as selection
+    import and command builders).
+    """
     rows = []
     for line in output.splitlines():
         if not line.strip():
@@ -45,7 +69,7 @@ def parse_remote_ls(output: str) -> list[App]:
         app_id = parts[0].strip()
         name = parts[1].strip() if len(parts) > 1 else ""
         summary = parts[2].strip() if len(parts) > 2 else ""
-        if app_id:
+        if is_valid_app_id(app_id):
             rows.append(App(app_id=app_id, name=name, summary=summary,
                             category=_categorize(app_id)))
     return rows
@@ -104,54 +128,93 @@ def paginate(
     return items[start:start + size], total_pages, clamped
 
 
+def _atomic_write(path: str, text: str) -> None:
+    """Write ``text`` to ``path`` atomically (temp file + replace)."""
+    directory = os.path.dirname(os.path.abspath(path)) or "."
+    fd, tmp_path = tempfile.mkstemp(prefix=".fbi-", suffix=".tmp",
+                                    dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
 def save_selection(app_ids: list[str], path: str) -> None:
-    """Save app IDs to a file, one per line (plain text) or as JSON.
+    """Save app IDs atomically to a file (plain text or JSON array).
 
-    If *path* ends with ``.json``, writes a JSON array.  Otherwise writes
-    plain text (one ID per line).
-
-    Blank/whitespace-only entries and duplicates are silently skipped.
-    Order of first occurrence is preserved.
+    If *path* ends with ``.json``, writes a JSON array; otherwise writes
+    plain text (one ID per line). Blank/whitespace-only entries and
+    duplicates are skipped; first-occurrence order is preserved.
     """
     seen: set[str] = set()
     unique: list[str] = []
     for app_id in app_ids:
-        stripped = app_id.strip()
+        stripped = (app_id or "").strip()
         if stripped and stripped not in seen:
             seen.add(stripped)
             unique.append(stripped)
 
     if path.lower().endswith(".json"):
-        with open(path, "w", encoding="utf-8") as fh:
-            fh.write(json.dumps(unique, indent=2))
-            fh.write("\n")
+        text = json.dumps(unique, indent=2) + "\n"
     else:
-        with open(path, "w", encoding="utf-8") as fh:
-            for app_id in unique:
-                fh.write(app_id + "\n")
+        text = "".join(app_id + "\n" for app_id in unique)
+    _atomic_write(path, text)
 
 
 def load_selection(path: str) -> tuple[list[str], int]:
     """Load app IDs from a file (plain text or JSON).
 
-    For JSON files (*path* ends with ``.json``) the file must contain a
-    JSON array of strings; each entry is validated as a Flatpak app ID.
+    JSON files may contain the legacy array of strings or a versioned
+    object ``{"schema": 1, "apps": [...]}``. Every non-string entry is
+    counted as skipped. Malformed JSON and wrong root types raise
+    ``ValueError`` with a readable message.
 
     For plain-text files blank lines and ``#`` comments are ignored.
 
-    Duplicates are removed, order is kept.  Entries that do not look like
-    valid Flatpak app IDs are silently dropped (e.g. shell-injection
-    attempts such as ``--assumeyes`` or ``; rm -rf ~``).
+    Duplicates are removed, order is kept. Entries that do not match the
+    Flatpak app-ID pattern are dropped and counted in ``skipped``.
 
-    Returns a ``(ids, skipped_count)`` tuple where ``skipped_count`` is
-    the number of lines that were dropped due to invalid app-ID format.
+    Returns a ``(ids, skipped_count)`` tuple.
     """
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        raise
+    if size > MAX_SELECTION_BYTES:
+        raise ValueError(
+            f"Selection file is too large ({size} bytes; limit "
+            f"{MAX_SELECTION_BYTES}).")
+
+    skipped = 0
     if path.lower().endswith(".json"):
         with open(path, "r", encoding="utf-8") as fh:
-            data = json.loads(fh.read())
-        if not isinstance(data, list):
-            raise ValueError("JSON selection file must contain a JSON array.")
-        raw = [item for item in data if isinstance(item, str) and item]
+            try:
+                data = json.loads(fh.read())
+            except json.JSONDecodeError as exc:
+                raise ValueError(
+                    f"Invalid JSON selection file: {exc.msg} "
+                    f"(line {exc.lineno}, column {exc.colno})") from exc
+        if isinstance(data, list):
+            items = data
+        elif (isinstance(data, dict) and isinstance(data.get("apps"), list)
+              and data.get("schema") == 1):
+            items = data["apps"]
+        else:
+            raise ValueError(
+                "JSON selection file must contain an array of app IDs or "
+                "an object {\"schema\": 1, \"apps\": [...]}.")
+        raw: list[str] = []
+        for item in items:
+            if isinstance(item, str):
+                raw.append(item)
+            else:
+                skipped += 1
     else:
         with open(path, "r", encoding="utf-8") as fh:
             raw = [ln.strip() for ln in fh
@@ -159,13 +222,15 @@ def load_selection(path: str) -> tuple[list[str], int]:
 
     seen: set[str] = set()
     unique: list[str] = []
-    skipped = 0
+    entries_seen = 0
     for app_id in raw:
+        entries_seen += 1
+        if entries_seen > MAX_SELECTION_ENTRIES:
+            raise ValueError(
+                f"Selection file has more than {MAX_SELECTION_ENTRIES} "
+                "entries.")
         app_id = app_id.strip()
-        if not app_id:
-            skipped += 1
-            continue
-        if not _APP_ID_RE.match(app_id):
+        if not app_id or not is_valid_app_id(app_id):
             skipped += 1
             continue
         if app_id not in seen:
@@ -176,7 +241,11 @@ def load_selection(path: str) -> tuple[list[str], int]:
 
 __all__ = [
     "CATEGORY_MAP",
+    "MAX_APP_ID_LENGTH",
+    "MAX_SELECTION_BYTES",
+    "MAX_SELECTION_ENTRIES",
     "filter_rows",
+    "is_valid_app_id",
     "load_selection",
     "paginate",
     "parse_remote_ls",

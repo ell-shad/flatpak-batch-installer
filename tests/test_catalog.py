@@ -5,7 +5,9 @@ import tempfile
 import unittest
 
 from flatpak_batch_installer.catalog import (
+    MAX_SELECTION_BYTES,
     filter_rows,
+    is_valid_app_id,
     load_selection,
     paginate,
     parse_remote_ls,
@@ -37,6 +39,25 @@ class ParseTest(unittest.TestCase):
     def test_missing_summary(self):
         self.assertEqual(parse_remote_ls("org.a.B\tB"),
                          [App("org.a.B", "B", "", "Other")])
+
+    def test_skips_invalid_ids(self):
+        rows = parse_remote_ls(
+            "--assumeyes\tBad\tS\n"
+            "org.a B\tSpace\tS\n"
+            "; rm -rf ~\tEvil\tS\n"
+            "org.valid.App\tValid\tS\n"
+        )
+        self.assertEqual([r.app_id for r in rows], ["org.valid.App"])
+
+
+class AppIdTest(unittest.TestCase):
+    def test_valid_and_invalid(self):
+        for good in ("org.gimp.GIMP", "io.github.flatpak-batch-installer",
+                     "a", "app.1"):
+            self.assertTrue(is_valid_app_id(good), good)
+        for bad in ("", "--assumeyes", "; rm -rf ~", "-lead",
+                    "has space", "org.a\nB", "a" * 256, "tab\tid"):
+            self.assertFalse(is_valid_app_id(bad), repr(bad))
 
 
 class FilterTest(unittest.TestCase):
@@ -151,6 +172,67 @@ class SelectionFileTest(unittest.TestCase):
             self.assertGreater(skipped, 0)
             self.assertNotIn("--bad", ids)
             self.assertNotIn("", ids)
+
+    def test_load_json_counts_non_string_entries(self):
+        import json as _json
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "sel.json")
+            with open(path, "w", encoding="utf-8") as fh:
+                _json.dump(["org.a.B", 5, None, {"x": 1}, 3.5], fh)
+            ids, skipped = load_selection(path)
+            self.assertEqual(ids, ["org.a.B"])
+            self.assertEqual(skipped, 4)
+
+    def test_load_malformed_json_raises_readable_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "broken.json")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("[\"org.a.B\", \"org.c.D\"")
+            with self.assertRaises(ValueError) as ctx:
+                load_selection(path)
+            self.assertIn("Invalid JSON", str(ctx.exception))
+            self.assertIn("line", str(ctx.exception))
+
+    def test_load_truncated_json_raises(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "trunc.json")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("[\"org.a")
+            with self.assertRaises(ValueError):
+                load_selection(path)
+
+    def test_load_wrong_root_type_raises(self):
+        import json as _json
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "obj.json")
+            with open(path, "w", encoding="utf-8") as fh:
+                _json.dump({"not": "a list"}, fh)
+            with self.assertRaises(ValueError):
+                load_selection(path)
+
+    def test_load_versioned_object(self):
+        import json as _json
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "sel.json")
+            with open(path, "w", encoding="utf-8") as fh:
+                _json.dump({"schema": 1, "apps": ["org.a.B", "org.c.D"]}, fh)
+            ids, skipped = load_selection(path)
+            self.assertEqual(ids, ["org.a.B", "org.c.D"])
+            self.assertEqual(skipped, 0)
+
+    def test_load_rejects_oversized_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "big.txt")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("a" * (MAX_SELECTION_BYTES + 1))
+            with self.assertRaises(ValueError):
+                load_selection(path)
+
+    def test_save_is_atomic_and_leaves_no_temp_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "sel.json")
+            save_selection(["org.a.B", "org.a.B"], path)
+            self.assertEqual(sorted(os.listdir(tmp)), ["sel.json"])
 
 
 if __name__ == "__main__":

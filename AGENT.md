@@ -11,7 +11,7 @@ also runs without it) — never add more without explicit user approval.
 
 ```text
 flatpak-gui.py      thin launcher (imports flatpak_batch_installer.app:main)
-flatpak-gui.py      deprecated shim, warns and delegates
+flathub-gui.py      deprecated shim, warns and delegates
 flatpak_batch_installer/
   __init__.py       version
   app.py            CLI parsing (run_cli), GUI entry (run_gui), main()

@@ -35,9 +35,9 @@ instructions.
 - Python 3.10+
 - Tkinter (`sudo apt install python3-tk` on Debian/Ubuntu)
 - Flatpak with the Flathub remote configured
-- ttkbootstrap for the modern Bootstrap-style themes
-  (`pip install ttkbootstrap`; without it the app falls back to its
-  built-in light/dark themes — installed automatically via pip/pipx)
+- ttkbootstrap (declared dependency, installed automatically via pip/pipx)
+  for the modern Bootstrap-style themes; without it the app still runs with
+  its built-in light/dark themes (CI tests both ways)
 
 ## Quick start
 
@@ -60,18 +60,25 @@ python3 flatpak-gui.py
    **Help** menu — everything is documented in-app
    (also: `python3 flatpak-gui.py --help-guide`).
 
-Long operations (catalog load, metadata update, install) run in background
-threads. The **progress bar + "Working…" label** is only a busy spinner: it
-animates while such an operation runs and stops when it finishes. The exact
-Flatpak output streams into the log area below the table.
+Long operations (catalog load, metadata update, install, uninstall, update)
+run in background threads; worker threads never touch widgets directly. The
+**progress bar + "Working…" label** is only a busy spinner: it animates while
+such an operation runs and stops when it finishes. Flatpak output streams live
+into the log area below the table, and the **Cancel** button stops running
+install/uninstall/update operations.
 
 ## Other GUI features
 
 - **Installed Apps tab** — view all installed Flatpak apps (user + system
-  scopes merged); select one or more and click **Uninstall Selected**
-  (confirmation required before any package is removed).
+  scopes merged, each row shows its **Scope**); select one or more and click
+  **Uninstall Selected** (confirmation required). Each row uninstalls from its
+  own scope — the global scope radio is never used for uninstall. App data is
+  kept (no `--delete-data`).
 - **Update All button** — updates every installed Flatpak app for the
   current scope; streams live output to the log; requires confirmation.
+- **Cancel button** — stops a running install, uninstall or update. The child
+  process group gets SIGTERM, then SIGKILL after a grace period; app data is
+  never deleted.
 - **App detail panel** — a collapsible panel below the catalog list shows the
   full name, app ID, install status badge, and a plain-text summary for
   whichever row is focused.
@@ -116,7 +123,7 @@ Or, after `pip install .`, use the `flatpak-batch-installer` command directly.
 
 ```text
 flatpak-gui.py      thin launcher
-flatpak-gui.py      deprecated alias (warns, delegates)
+flathub-gui.py      deprecated alias (warns, delegates)
 flatpak_batch_installer/
   __init__.py       version
   __main__.py       `python -m flatpak_batch_installer`
@@ -134,6 +141,7 @@ assets/             icon source + generated PNGs, hicolor set, banner
 packaging/          desktop file, AppStream metainfo, AppImage + .deb + Flatpak builds
 docs/               DISTRIBUTION.md (packaging research + how-tos)
 tests/              unittest suite (run with `make test`)
+ROADMAP.md          merged plan for the Rust rewrite (future work)
 ```
 
 See [AGENT.md](AGENT.md) for contributor/agent notes,

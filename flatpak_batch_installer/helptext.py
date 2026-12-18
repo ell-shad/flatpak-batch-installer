@@ -51,6 +51,8 @@ WHAT IS WHAT
   Log area ........ Every flatpak command plus its full output.
                     The spinner + "Working…" (top right) only means a
                     background job is running — it is not a progress %.
+  Cancel .......... Stops a running install, uninstall or update.
+                    App data is kept on uninstall (never --delete-data).
 
 TYPICAL FIXES
   Names/summaries empty ... Click Update (fetches AppStream metadata).
@@ -98,7 +100,7 @@ def about_text(version: str) -> str:
         "install them all with one Flatpak command.\n"
         "\n"
         "GNU GPLv3 or later — Flatpak Batch Installer contributors.\n"
-        "Built with Python + Tkinter (standard library only).\n"
+        "Built with Python + Tkinter; optional ttkbootstrap themes.\n"
         "\n"
         f"{HOMEPAGE}\n"
         f"{ISSUES}"

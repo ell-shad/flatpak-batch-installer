@@ -130,11 +130,14 @@ class FlathubBrowser(tk.Tk):
         self._filter_job = None
         self._search_history: list[str] = []
         self._tooltip_widgets: list[_ToolTip] = []
-        # Installed tab state
+        # Installed tab state (selection keyed by (app_id, scope))
         self.installed_rows: list[dict] = []
-        self.installed_tab_selected: set[str] = set()
+        self.installed_tab_selected: set[tuple[str, str]] = set()
         self._installed_tab_loaded: bool = False
-        self._installed_row_by_iid: dict[str, str] = {}  # iid -> app_id
+        self._installed_row_by_iid: dict[str, tuple[str, str]] = {}
+        # Main-thread callback queue for background workers
+        self._ui_queue: queue.Queue = queue.Queue()
+        self._cancel_event: threading.Event | None = None
 
         self._build_widgets()
         self._init_theme()
@@ -413,6 +416,7 @@ class FlathubBrowser(tk.Tk):
         # Log area with toggle
         log_toggle_bar = ttk.Frame(right_pane)
         log_toggle_bar.pack(fill="x", padx=(4, 0), pady=(2, 0))
+        self._log_toggle_bar = log_toggle_bar
         ttk.Label(log_toggle_bar, text="Log").pack(side="left")
         self._log_visible = True
         self._log_toggle_btn = ttk.Button(log_toggle_bar, text="Hide",
@@ -461,6 +465,12 @@ class FlathubBrowser(tk.Tk):
             side="left", fill="y", padx=6)
         ttk.Label(statusbar, textvariable=self.busy_label_var).pack(
             side="right")
+        self.cancel_btn = ttk.Button(statusbar, text="Cancel",
+                                     command=self._cancel_operation,
+                                     state="disabled")
+        self.cancel_btn.pack(side="right", padx=(6, 4))
+        self._add_tooltip(self.cancel_btn,
+                          "Cancel the running Flapak operation")
         self.progress = ttk.Progressbar(statusbar, mode="indeterminate",
                                         length=100)
         self.progress.pack(side="right", padx=(0, 4))
@@ -506,21 +516,16 @@ class FlathubBrowser(tk.Tk):
         self._add_tooltip(uninstall_btn,
                           "Uninstall the checked apps (asks for confirmation)")
 
-        # Scope radios (shared self.scope_var)
-        ttk.Radiobutton(toolbar, text="User", variable=self.scope_var,
-                        value="user",
-                        command=self._on_scope_change).pack(side="left")
-        ttk.Radiobutton(toolbar, text="System", variable=self.scope_var,
-                        value="system",
-                        command=self._on_scope_change).pack(side="left",
-                                                             padx=(4, 0))
+        ttk.Label(toolbar,
+                  text="Each row uninstalls from its own scope.").pack(
+                      side="left", padx=(4, 0))
 
         self._installed_count_var = tk.StringVar(value="Selected: 0")
         ttk.Label(toolbar, textvariable=self._installed_count_var).pack(
             side="left", padx=(12, 0))
 
         # Treeview
-        columns = ("sel", "app_id", "name", "version", "origin")
+        columns = ("sel", "app_id", "name", "version", "scope", "origin")
         self._installed_tree = ttk.Treeview(parent, columns=columns,
                                              show="headings",
                                              selectmode="extended")
@@ -528,12 +533,14 @@ class FlathubBrowser(tk.Tk):
         self._installed_tree.heading("app_id", text="App ID")
         self._installed_tree.heading("name", text="Name")
         self._installed_tree.heading("version", text="Version")
+        self._installed_tree.heading("scope", text="Scope")
         self._installed_tree.heading("origin", text="Origin")
         self._installed_tree.column("sel", width=36, anchor="center",
                                      stretch=False)
         self._installed_tree.column("app_id", width=280, anchor="w")
         self._installed_tree.column("name", width=200, anchor="w")
         self._installed_tree.column("version", width=100, anchor="w")
+        self._installed_tree.column("scope", width=70, anchor="w")
         self._installed_tree.column("origin", width=120, anchor="w")
         inst_scroll = ttk.Scrollbar(parent,
                                     command=self._installed_tree.yview)
@@ -578,16 +585,13 @@ class FlathubBrowser(tk.Tk):
                     self.log_queue.put(
                         f"Note: could not list {s} installed apps: {err}")
                 else:
-                    # Tag each row with the scope it came from
                     for r in rows:
                         r = dict(r)
                         r["scope"] = s
                         all_rows.append(r)
-            self.installed_rows = all_rows
 
             def finish():
-                if not self._alive:
-                    return
+                self.installed_rows = all_rows
                 self.set_busy(False)
                 self._installed_tab_loaded = True
                 self._installed_row_by_iid.clear()
@@ -595,18 +599,21 @@ class FlathubBrowser(tk.Tk):
                 for child in self._installed_tree.get_children():
                     self._installed_tree.delete(child)
                 for index, row in enumerate(all_rows):
+                    scope = row.get("scope", "")
+                    app_id = row.get("app_id", "")
                     iid = self._installed_tree.insert(
                         "", "end",
                         values=(
                             UNCHECKED,
-                            row.get("app_id", ""),
+                            app_id,
                             row.get("name", ""),
                             row.get("version", ""),
+                            scope,
                             row.get("origin", ""),
                         ),
                         tags=("even" if index % 2 == 0 else "odd",),
                     )
-                    self._installed_row_by_iid[iid] = row.get("app_id", "")
+                    self._installed_row_by_iid[iid] = (app_id, scope)
                 self._installed_status_var.set(
                     f"Showing {len(all_rows)} installed app(s).")
                 self._update_installed_count()
@@ -615,9 +622,7 @@ class FlathubBrowser(tk.Tk):
                                   if r.get("app_id")}
                 self.apply_filter()
 
-            if not self._alive:
-                return
-            self.after(0, finish)
+            self._post_ui(finish)
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -628,14 +633,14 @@ class FlathubBrowser(tk.Tk):
         if not row or row not in self._installed_row_by_iid:
             return
         if col == "#1":
-            app_id = self._installed_row_by_iid[row]
-            if app_id in self.installed_tab_selected:
-                self.installed_tab_selected.discard(app_id)
+            key = self._installed_row_by_iid[row]
+            if key in self.installed_tab_selected:
+                self.installed_tab_selected.discard(key)
             else:
-                self.installed_tab_selected.add(app_id)
+                self.installed_tab_selected.add(key)
             # Update checkbox value
             vals = list(self._installed_tree.item(row, "values"))
-            vals[0] = (CHECKED if app_id in self.installed_tab_selected
+            vals[0] = (CHECKED if key in self.installed_tab_selected
                        else UNCHECKED)
             self._installed_tree.item(row, values=tuple(vals))
             self._update_installed_count()
@@ -646,49 +651,65 @@ class FlathubBrowser(tk.Tk):
         self._installed_count_var.set(f"Selected: {n}")
 
     def _uninstall_selected(self):
-        """Uninstall the apps checked in the Installed tab."""
+        """Uninstall the checked apps, each from its own row scope."""
         if self.busy:
             messagebox.showinfo("Please wait", "Another operation is running.")
             return
-        ids = sorted(self.installed_tab_selected)
-        if not ids:
+        keys = sorted(self.installed_tab_selected, key=lambda k: (k[1], k[0]))
+        if not keys:
             messagebox.showinfo("Nothing selected",
                                 "Check at least one app in the list.")
             return
-        scope = self.scope_var.get()
-        preview = "\n".join(ids)
+        groups: dict[str, list[str]] = {}
+        for app_id, scope in keys:
+            groups.setdefault(scope, []).append(app_id)
+        cmds: list[list[str]] = []
+        try:
+            for scope_name in sorted(groups):
+                cmds.append(build_uninstall_cmd(
+                    scope_name, sorted(groups[scope_name])))
+        except ValueError as exc:
+            messagebox.showerror("Uninstall failed", str(exc))
+            return
+        preview = "\n".join(f"[{scope}] {app_id}"
+                            for app_id, scope in keys)
         if not messagebox.askyesno(
                 "Confirm uninstall",
-                f"Uninstall {len(ids)} app(s) with scope '{scope}'?\n\n"
-                f"{preview[:2000]}"
+                f"Uninstall {len(keys)} app(s) from the selected row scopes?"
+                f"\n\n{preview[:2000]}"
                 + ("\n..." if len(preview) > 2000 else "")):
             return
-        cmd = build_uninstall_cmd(scope, ids)
         self.set_busy(True)
-        self.status.set(f"Uninstalling {len(ids)} app(s)…")
-        self.log_queue.put("Running: " + " ".join(cmd))
+        cancel_event = self._begin_cancelable()
+        self.status.set(f"Uninstalling {len(keys)} app(s)…")
 
         def worker():
-            from .installer import stream_command
-            exit_code = stream_command(cmd, self.log_queue.put, timeout=300)
-            self.log_queue.put(f"Uninstall finished with exit code {exit_code}")
+            codes: list[int] = []
+            for cmd in cmds:
+                self.log_queue.put("Running: " + " ".join(cmd))
+                code = stream_command(cmd, self.log_queue.put,
+                                      timeout=None,
+                                      cancel_event=cancel_event)
+                codes.append(code)
+                self.log_queue.put(
+                    f"Uninstall finished with exit code {code}")
+                if code in (124, 130):
+                    break
 
             def finish():
-                if not self._alive:
-                    return
-                self.set_busy(False)
                 self.installed_tab_selected.clear()
                 self._installed_tab_loaded = False  # force reload
-                self._load_installed_tab()
-                if exit_code == 0:
+                if codes and all(c == 0 for c in codes):
                     self.status.set(
-                        f"Uninstalled {len(ids)} app(s) successfully.")
+                        f"Uninstalled {len(keys)} app(s) successfully.")
+                elif 130 in codes:
+                    self.status.set("Uninstall cancelled.")
                 else:
                     self.status.set("Uninstall command failed. See log.")
+                self.set_busy(False)
+                self._load_installed_tab()
 
-            if not self._alive:
-                return
-            self.after(0, finish)
+            self._post_ui(finish)
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -704,31 +725,30 @@ class FlathubBrowser(tk.Tk):
                 "This may take several minutes."):
             return
         self.set_busy(True)
+        cancel_event = self._begin_cancelable()
         self.status.set(f"Updating all installed apps (scope: {scope})…")
         self.log_queue.put(
             f"Running: flatpak --{scope} update --noninteractive --assumeyes")
 
         def worker():
-            exit_code = run_update_all(scope, self.log_queue.put)
+            exit_code = run_update_all(scope, self.log_queue.put,
+                                       cancel_event=cancel_event)
             self.log_queue.put(f"Update finished with exit code {exit_code}")
-            # Refresh installed set
             installed, _ = get_installed_union()
 
             def finish():
-                if not self._alive:
-                    return
-                self.set_busy(False)
                 self.installed = installed
                 self._installed_tab_loaded = False
-                self._load_installed_tab()
                 if exit_code == 0:
                     self.status.set("All apps updated successfully.")
+                elif exit_code == 130:
+                    self.status.set("Update cancelled.")
                 else:
                     self.status.set("Update command failed. See log.")
+                self.set_busy(False)
+                self._load_installed_tab()
 
-            if not self._alive:
-                return
-            self.after(0, finish)
+            self._post_ui(finish)
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -747,8 +767,45 @@ class FlathubBrowser(tk.Tk):
         self.refresh_marks()
         self.update_count()
 
-    # -- window close -------------------------------------------------------
+    # -- window close / cancellation / UI queue -----------------------------
+    def _post_ui(self, callback):
+        """Queue a callback for the Tk main thread (safe from workers)."""
+        self._ui_queue.put(callback)
+
+    def _drain_ui_queue(self):
+        """Run queued worker callbacks on the Tk main thread."""
+        while self._alive:
+            try:
+                callback = self._ui_queue.get_nowait()
+            except queue.Empty:
+                return
+            try:
+                callback()
+            except tk.TclError:
+                return
+
+    def _begin_cancelable(self) -> threading.Event:
+        self._cancel_event = threading.Event()
+        return self._cancel_event
+
+    def _cancel_operation(self):
+        if self._cancel_event is not None and self.busy:
+            self._cancel_event.set()
+            try:
+                self.cancel_btn.state(["disabled"])
+            except tk.TclError:
+                pass
+            self.status.set("Cancelling…")
+
     def _on_close(self):
+        if self.busy:
+            if not messagebox.askyesno(
+                    "Operation running",
+                    "A Flatpak operation is still running.\n"
+                    "Cancel it and quit?"):
+                return
+            if self._cancel_event is not None:
+                self._cancel_event.set()
         self._alive = False
         self.destroy()
 
@@ -761,23 +818,38 @@ class FlathubBrowser(tk.Tk):
     def append_log(self, text):
         self.log.configure(state="normal")
         self.log.insert("end", text + "\n")
+        line_count = int(self.log.index("end-1c").split(".")[0])
+        if line_count > 5000:
+            self.log.delete("1.0", f"{line_count - 5000}.0")
         self.log.see("end")
         self.log.configure(state="disabled")
 
     def poll_log(self):
+        if not self._alive:
+            return
         try:
             while True:
                 try:
-                    self.append_log(self.log_queue.get_nowait())
-                except tk.TclError:
-                    return
-        except queue.Empty:
-            pass
+                    line = self.log_queue.get_nowait()
+                except queue.Empty:
+                    break
+                self.append_log(line)
+        except tk.TclError:
+            return
+        self._drain_ui_queue()
         if self._alive:
             self.after(100, self.poll_log)
 
     def set_busy(self, busy):
         self.busy = busy
+        try:
+            if busy:
+                self.cancel_btn.state(["!disabled"])
+            else:
+                self.cancel_btn.state(["disabled"])
+                self._cancel_event = None
+        except tk.TclError:
+            pass
         if busy:
             self.busy_label_var.set("Working…")
             self.progress.start(12)
@@ -967,22 +1039,23 @@ class FlathubBrowser(tk.Tk):
             rows, err = load_catalog(scope)
             if err:
                 self.log_queue.put("ERROR: " + err)
-                if not self._alive:
-                    return
-                self.after(0, lambda: [
-                    self.set_busy(False),
-                    self.status.set("Failed to load catalog. See log for details."),
-                ])
+
+                def finish_err():
+                    self.set_busy(False)
+                    self.status.set(
+                        "Failed to load catalog. See log for details.")
+
+                self._post_ui(finish_err)
                 return
             installed, inst_errors = get_installed_union()
             for scope_name, scope_err in inst_errors.items():
                 self.log_queue.put(
                     f"Note: could not list {scope_name} apps: {scope_err}")
             nameless = sum(1 for app in rows if not app.name and not app.summary)
-            self.all_rows = rows
-            self.installed = installed
 
             def finish():
+                self.all_rows = rows
+                self.installed = installed
                 self.set_busy(False)
                 self.page = 0
                 # Populate category combobox
@@ -1003,9 +1076,7 @@ class FlathubBrowser(tk.Tk):
                     f"Catalog loaded: {len(rows)} apps; "
                     f"{len(installed)} installed known.")
 
-            if not self._alive:
-                return
-            self.after(0, finish)
+            self._post_ui(finish)
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1026,17 +1097,20 @@ class FlathubBrowser(tk.Tk):
                 self.log_queue.put(
                     "Metadata update failed: " +
                     (result.stderr.strip() or "unknown error"))
-                if not self._alive:
-                    return
-                self.after(0, lambda: [
-                    self.set_busy(False),
-                    self.status.set("Metadata update failed. See log."),
-                ])
+
+                def fail():
+                    self.set_busy(False)
+                    self.status.set("Metadata update failed. See log.")
+
+                self._post_ui(fail)
                 return
             self.log_queue.put("Metadata update finished. Reloading catalog...")
-            if not self._alive:
-                return
-            self.after(0, lambda: [self.set_busy(False), self.load_catalog()])
+
+            def done():
+                self.set_busy(False)
+                self.load_catalog()
+
+            self._post_ui(done)
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1210,9 +1284,7 @@ class FlathubBrowser(tk.Tk):
         self.detail_summary_text.configure(state="disabled")
 
         if not self._detail_panel_visible:
-            self._detail_panel.pack(fill="x", before=self.log.master
-                                    if False else self._detail_panel)
-            self._detail_panel.pack(fill="x")
+            self._detail_panel.pack(fill="x", before=self._log_toggle_bar)
             self._detail_panel_visible = True
 
     def select_all_visible(self):
@@ -1283,7 +1355,7 @@ class FlathubBrowser(tk.Tk):
             return
         try:
             ids, skipped = load_selection(path)
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             messagebox.showerror("Load failed", str(exc))
             return
         known = {app.app_id for app in self.all_rows}
@@ -1330,7 +1402,13 @@ class FlathubBrowser(tk.Tk):
         dlg.transient(self)
         self._dialogs[key] = dlg
         self._dialog_texts.pop(key, None)
-        dlg.bind("<Destroy>", lambda e: self._dialog_texts.pop(key, None))
+
+        def _cleanup(_event=None):
+            self._dialog_texts.pop(key, None)
+            if self._dialogs.get(key) is dlg:
+                self._dialogs.pop(key, None)
+
+        dlg.bind("<Destroy>", _cleanup)
         return dlg
 
     def _title_font(self, delta=6):
@@ -1478,7 +1556,11 @@ class FlathubBrowser(tk.Tk):
             return
         scope = self.scope_var.get()
         already = [i for i in ids if i in self.installed]
-        cmd = build_install_cmd(scope, REMOTE, ids)
+        try:
+            cmd = build_install_cmd(scope, REMOTE, ids)
+        except ValueError as exc:
+            messagebox.showerror("Install failed", str(exc))
+            return
         preview = "\n".join(ids)
         if not messagebox.askyesno(
                 "Confirm install",
@@ -1489,10 +1571,13 @@ class FlathubBrowser(tk.Tk):
                    if already else "")):
             return
         self.set_busy(True)
+        cancel_event = self._begin_cancelable()
         self.status.set(f"Installing {len(ids)} app(s)...")
         self.log_queue.put("Running: " + " ".join(cmd))
 
-        # Show per-app progress panel and populate rows
+        # Show per-app progress panel. Statuses are batch-level only:
+        # flatpak output is human-oriented, so per-app success is never
+        # guessed from substrings or from the batch exit code alone.
         self._progress_iids: dict[str, str] = {}
         for child in self._progress_tree.get_children():
             self._progress_tree.delete(child)
@@ -1503,68 +1588,45 @@ class FlathubBrowser(tk.Tk):
             self._progress_iids[app_id] = iid
         self.progress_panel.pack(fill="x", padx=(4, 0))
 
-        def _update_progress(app_id: str, status_text: str, tag: str):
-            """Safely update a progress row from the background thread."""
-            if not self._alive:
-                return
-            iid = self._progress_iids.get(app_id)
-            if iid:
-                try:
-                    self._progress_tree.item(
-                        iid,
-                        values=(app_id, status_text),
-                        tags=(tag,))
-                except tk.TclError:
-                    pass
-
-        def on_line(line: str):
-            self.log_queue.put(line)
-            # Parse line to detect per-app status changes
-            lower = line.lower()
-            for app_id in ids:
-                app_lower = app_id.lower()
-                if app_lower in lower:
-                    if "installing" in lower or "install" in lower:
-                        self.after(0, lambda a=app_id: _update_progress(
-                            a, "Installing…", "installing"))
-                    elif "error" in lower or "failed" in lower:
-                        self.after(0, lambda a=app_id: _update_progress(
-                            a, "Failed", "failed"))
-
         def worker():
-            exit_code = stream_command(cmd, on_line)
-            # Mark remaining queued/installing as done or failed
-            final_tag = "done" if exit_code == 0 else "failed"
-            final_text = "Done" if exit_code == 0 else "Failed"
-            for app_id, iid in self._progress_iids.items():
-                if not self._alive:
-                    return
-                try:
-                    current = self._progress_tree.item(iid, "values")
-                    if current and current[1] in ("Queued", "Installing…"):
-                        self.after(0, lambda a=app_id: _update_progress(
-                            a, final_text, final_tag))
-                except tk.TclError:
-                    pass
+            def mark_running():
+                self._set_progress_all("In batch…", "installing")
+            self._post_ui(mark_running)
+            exit_code = stream_command(cmd, self.log_queue.put,
+                                       timeout=None,
+                                       cancel_event=cancel_event)
             self.log_queue.put(f"Finished with exit code {exit_code}")
             installed, _ = get_installed_union()
-            self.installed = installed
 
             def finish():
-                self.set_busy(False)
-                self.apply_filter()
                 if exit_code == 0:
+                    self._set_progress_all("Completed (batch)", "done")
                     self.status.set(
                         f"Installed {len(ids)} app(s) successfully.")
+                elif exit_code == 130:
+                    self._set_progress_all("Cancelled", "queued")
+                    self.status.set("Install cancelled.")
                 else:
+                    self._set_progress_all("Failed (batch)", "failed")
                     self.status.set(
                         "Install command failed. See log. "
                         "Hint: try scope 'User' if permission was denied.")
-            if not self._alive:
-                return
-            self.after(0, finish)
+                self.installed = installed
+                self.set_busy(False)
+                self.apply_filter()
+
+            self._post_ui(finish)
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def _set_progress_all(self, status_text: str, tag: str):
+        """Update every progress row (main thread only)."""
+        for app_id, iid in self._progress_iids.items():
+            try:
+                self._progress_tree.item(
+                    iid, values=(app_id, status_text), tags=(tag,))
+            except tk.TclError:
+                pass
 
 
 __all__ = ["FlathubBrowser"]

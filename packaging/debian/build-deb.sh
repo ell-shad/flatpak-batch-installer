@@ -41,16 +41,24 @@ if ! python3 -m pip --version >/dev/null 2>&1; then
   echo "need pip to fetch ttkbootstrap (Debian/Ubuntu: python3-pip)"; exit 1
 fi
 mkdir -p "$WORK/wheels"
-python3 -m pip download -q --no-deps --dest="$WORK/wheels" "ttkbootstrap>=1.10"
-python3 - "$WORK/wheels" "$STAGE/usr/share/$BIN/deps" <<'EOF'
+TTKBOOTSTRAP_VERSION="2.2.8"
+TTKBOOTSTRAP_SHA256="12421b0f7ae88f4a420d37bd44986c85ef6f616e8a2fbabd6ea61b19757fccce"
+python3 -m pip download -q --no-deps --dest="$WORK/wheels" \
+  "ttkbootstrap==${TTKBOOTSTRAP_VERSION}"
+python3 - "$WORK/wheels" "$STAGE/usr/share/$BIN/deps" \
+  "$TTKBOOTSTRAP_SHA256" <<'EOF'
 import glob
+import hashlib
 import os
 import sys
 import zipfile
-wheels, dest = sys.argv[1], sys.argv[2]
+wheels, dest, expected = sys.argv[1], sys.argv[2], sys.argv[3]
 found = sorted(glob.glob(os.path.join(wheels, "*.whl")))
 assert found, "no wheels downloaded"
 for whl in found:
+    with open(whl, "rb") as fh:
+        actual = hashlib.sha256(fh.read()).hexdigest()
+    assert actual == expected, f"sha256 mismatch for {whl}: {actual} != {expected}"
     with zipfile.ZipFile(whl) as archive:
         archive.extractall(dest)
 print("unpacked:", ", ".join(os.path.basename(w) for w in found))

@@ -1,9 +1,7 @@
 """Application entry point: CLI mode and GUI launcher."""
 
 import argparse
-import subprocess
 import sys
-import tkinter as tk
 
 from . import __version__
 from .config import DEFAULT_SCOPE, REMOTE
@@ -14,6 +12,7 @@ from .flatpak import (
     get_installed_union,
     load_catalog,
 )
+from .installer import stream_command
 
 
 def run_cli(argv=None) -> int:
@@ -57,10 +56,13 @@ def run_cli(argv=None) -> int:
         if not args.install:
             print("Error: --install needs at least one app ID.", file=sys.stderr)
             return 2
-        cmd = build_install_cmd(args.scope, REMOTE, args.install)
-        print("Running: " + " ".join(cmd))
-        proc = subprocess.run(cmd)
-        return proc.returncode
+        try:
+            cmd = build_install_cmd(args.scope, REMOTE, args.install)
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        print("Running: " + " ".join(cmd), flush=True)
+        return stream_command(cmd, lambda line: print(line, flush=True))
 
     if args.list:
         rows, err = load_catalog(args.scope)
@@ -77,6 +79,9 @@ def run_cli(argv=None) -> int:
 
 
 def run_gui() -> int:
+    # Import Tk only when the GUI is actually requested, so CLI mode works
+    # on headless systems without Tkinter installed.
+    import tkinter as tk
     from .ui import FlathubBrowser
     try:
         FlathubBrowser().mainloop()

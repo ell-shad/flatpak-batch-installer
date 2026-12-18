@@ -5,6 +5,58 @@ All notable changes to this project are documented here. Format follows
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-18
+
+Final Python release before the Rust rewrite (`ROADMAP.md`).
+
+### Fixed
+
+- **Scope-aware uninstall** — installed rows show their scope and
+  `installed_tab_selected` is keyed by `(app_id, scope)`. Uninstall builds one
+  command per row scope instead of using the global scope selector.
+- **Real streaming** — `stream_command()` delivers output lines live while the
+  process runs instead of buffering until exit. The log is bounded (5000 lines).
+- **Cancellation and timeouts** — installs, uninstalls and updates have no hard
+  timeout; the new Cancel button (and closing the window mid-operation)
+  terminates the child process group (SIGTERM, grace, SIGKILL) and returns 130.
+  Read-only operations keep bounded timeouts (catalog 180 s, list 60 s).
+- **No Tk access from worker threads** — workers post callbacks to a main-thread
+  queue; no worker touches widgets or delays Tk calls across window destroy.
+- **Headless CLI** — Tkinter is imported only when the GUI starts, so
+  `--list`/`--installed`/`--install`/`--help-guide` work without Tk.
+- **App-ID validation everywhere** — `parse_remote_ls`, installed-list parsing,
+  `build_install_cmd` and `build_uninstall_cmd` validate IDs (max 255 chars);
+  command builders raise on invalid IDs and put `--` before positional args.
+- **Selection files** — malformed/truncated JSON and wrong root types raise
+  readable errors (shown in a dialog, not an uncaught callback exception);
+  non-string JSON entries count as skipped; reads accept both the legacy JSON
+  array and a versioned `{schema, apps}` object; writes stay legacy-compatible;
+  writes are atomic (temp file + rename); 1 MiB/10 000-entry caps.
+- **Detail panel** — removed the self-referential pack target that broke on
+  first row focus.
+- **Progress panel** — per-app rows report batch-level states only; no
+  substring guessing and no fake per-app success.
+- **Error diagnostics** — flatpak commands run with `LC_ALL=C.UTF-8` for
+  parseable English output; typed-wording tests added.
+- **Docs consistency** — About text no longer claims stdlib-only; README
+  structure fixed (`flathub-gui.py`); dependency wording aligned with
+  `pyproject.toml`.
+
+### Added
+
+- Cancel button in the status bar; streamed output for CLI `--install`.
+- Installed tab shows a Scope column and arch/branch data from `flatpak list`.
+- Fake-`flatpak` integration tests, real-subprocess streaming/timeout/cancel
+  tests, scope-confusion uninstall test, malformed-selection tests.
+- SHA-256 checksum generation in the release workflow; GitHub Actions pinned
+  by commit SHA; pinned ttkbootstrap wheel hash and appimagetool digests in
+  build scripts.
+
+### Security
+
+- `--delete-data` is never added on uninstall; app data is preserved.
+- Selection-file size/entry caps and atomic writes.
+
 ## [0.7.0] - 2026-10-11
 
 ### Fixed

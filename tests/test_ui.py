@@ -37,6 +37,11 @@ class BrowserTest(unittest.TestCase):
         self.app.all_rows = []
         self.app.installed = set()
         self.app.selected_ids = set()
+        self.app.busy = False
+        self.app._cancel_event = None
+        self.app.installed_tab_selected.clear()
+        self.app._installed_tab_loaded = False
+        self.app.installed_rows = []
         self.app.page = 0
         self.app.page_size_value = PAGE_SIZE
         self.app.page_size_var.set(str(PAGE_SIZE))
@@ -407,6 +412,130 @@ class BrowserTest(unittest.TestCase):
         with _mock.patch("flatpak_batch_installer.ui.messagebox.showinfo"):
             self.app._select_by_category()
         self.assertEqual(self.app.selected_ids, before)
+
+    # -----------------------------------------------------------------------
+    # Fix regression tests (review findings R-01/R-02/R-07/R-08)
+    # -----------------------------------------------------------------------
+
+    def _pump(self, condition, timeout=3.0):
+        import time
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            self.app.update()
+            self.app._drain_ui_queue()
+            if condition():
+                return True
+            time.sleep(0.01)
+        return condition()
+
+    def test_detail_panel_opens_without_error(self):
+        """Focusing a row must open the detail panel (no self-referential pack)."""
+        self.app.all_rows = [App("org.gimp.GIMP", "GIMP", "Image editor")]
+        self.app.apply_filter()
+        iid = next(iter(self.app.row_by_iid))
+        self.app.tree.selection_set(iid)
+        self.app.on_row_focus(None)
+        self.assertTrue(self.app._detail_panel_visible)
+        self.assertEqual(self.app.detail_id_var.get(), "org.gimp.GIMP")
+        self.assertEqual(self.app.detail_summary_text.get("1.0", "end-1c"),
+                         "Image editor")
+        self.assertTrue(self.app._detail_panel.winfo_manager())
+
+    def test_post_ui_queue_runs_callbacks(self):
+        hits = []
+        self.app._post_ui(lambda: hits.append("ran"))
+        self.app._drain_ui_queue()
+        self.assertEqual(hits, ["ran"])
+
+    def test_cancel_sets_event_and_disables_button(self):
+        event = self.app._begin_cancelable()
+        self.app.set_busy(True)
+        self.app._cancel_operation()
+        self.assertTrue(event.is_set())
+        self.app.set_busy(False)
+
+    def test_installed_rows_show_scope_and_uninstall_uses_row_scope(self):
+        import unittest.mock as _mock
+
+        def fake_details(scope, timeout=60):
+            if scope == "user":
+                return [{"app_id": "org.a.Shared", "name": "Shared",
+                         "version": "1", "origin": "flathub",
+                         "arch": "x86_64", "branch": "stable"}], None
+            return [{"app_id": "org.a.Shared", "name": "Shared",
+                     "version": "2", "origin": "flathub",
+                     "arch": "x86_64", "branch": "stable"},
+                    {"app_id": "org.b.Sys", "name": "Sys",
+                     "version": "1", "origin": "flathub",
+                     "arch": "x86_64", "branch": "stable"}], None
+
+        self.app.busy = False
+        with _mock.patch("flatpak_batch_installer.ui.get_installed_details",
+                         side_effect=fake_details):
+            self.app._load_installed_tab()
+            self.assertTrue(self._pump(
+                lambda: not self.app.busy
+                and self.app._installed_tab_loaded))
+        self.assertEqual(
+            self.app._installed_tree.heading("scope", "text"), "Scope")
+        keys = set(self.app._installed_row_by_iid.values())
+        self.assertEqual(keys, {
+            ("org.a.Shared", "user"),
+            ("org.a.Shared", "system"),
+            ("org.b.Sys", "system"),
+        })
+
+        # Global scope radio says user, but rows carry their own scope.
+        self.app.scope_var.set("user")
+        self.app.installed_tab_selected = {
+            ("org.a.Shared", "user"),
+            ("org.a.Shared", "system"),
+            ("org.b.Sys", "system"),
+        }
+        calls = []
+
+        def fake_stream(cmd, on_line, **kwargs):
+            calls.append(cmd)
+            return 0
+
+        with _mock.patch("flatpak_batch_installer.ui.messagebox.askyesno",
+                         return_value=True), \
+             _mock.patch("flatpak_batch_installer.ui.messagebox.showerror") as err, \
+             _mock.patch("flatpak_batch_installer.ui.stream_command",
+                         side_effect=fake_stream), \
+             _mock.patch("flatpak_batch_installer.ui.get_installed_union",
+                         return_value=(set(), {})), \
+             _mock.patch("flatpak_batch_installer.ui.get_installed_details",
+                         return_value=([], None)):
+            self.app._uninstall_selected()
+            self._pump(lambda: len(calls) >= 2 and not self.app.busy)
+        err.assert_not_called()
+        self.assertEqual(len(calls), 2)
+        by_scope = {("--system" if "--system" in c else "--user"): c
+                    for c in calls}
+        self.assertEqual(set(by_scope), {"--user", "--system"})
+        user_cmd = by_scope["--user"]
+        system_cmd = by_scope["--system"]
+        self.assertEqual(user_cmd[-1], "org.a.Shared")
+        self.assertIn("org.a.Shared", system_cmd)
+        self.assertIn("org.b.Sys", system_cmd)
+
+    def test_load_malformed_json_shows_error_dialog(self):
+        import os
+        import tempfile
+        import unittest.mock as _mock
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "broken.json")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write('["org.a.B"')
+            with _mock.patch(
+                    "flatpak_batch_installer.ui.filedialog.askopenfilename",
+                    return_value=path), \
+                 _mock.patch(
+                    "flatpak_batch_installer.ui.messagebox.showerror") as err:
+                self.app.load_selection_dialog()
+        err.assert_called_once()
+        self.assertIn("Invalid JSON", err.call_args[0][1])
 
 
 if __name__ == "__main__":

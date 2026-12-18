@@ -29,11 +29,20 @@ class InstallCmdTest(unittest.TestCase):
         self.assertEqual(
             build_install_cmd("user", "flathub", ["b", "a", "b", ""]),
             ["flatpak", "--user", "install", "--assumeyes", "--noninteractive",
-             "flathub", "b", "a"])
+             "--", "flathub", "b", "a"])
 
     def test_system_scope(self):
         cmd = build_install_cmd("system", "flathub", ["org.a.B"])
         self.assertEqual(cmd[:2], ["flatpak", "--system"])
+
+    def test_rejects_invalid_ids(self):
+        for bad in ("--assumeyes", "; rm -rf ~", "-x", "org.a B", "a" * 300):
+            with self.assertRaises(ValueError, msg=bad):
+                build_install_cmd("user", "flathub", [bad])
+
+    def test_rejects_invalid_remote(self):
+        with self.assertRaises(ValueError):
+            build_install_cmd("user", "--evil", ["org.a.B"])
 
 
 class DiagnoseTest(unittest.TestCase):
@@ -50,6 +59,14 @@ class DiagnoseTest(unittest.TestCase):
     def test_permission(self):
         msg = diagnose_catalog_error("Permission denied", "system")
         self.assertIn("User", msg)
+
+    def test_network(self):
+        msg = diagnose_catalog_error("Error: couldn't resolve host", "user")
+        self.assertIn("Network error", msg)
+
+    def test_no_remote(self):
+        msg = diagnose_catalog_error("error: no remote named flathub", "user")
+        self.assertIn("Remote error", msg)
 
     def test_empty_stderr(self):
         self.assertIn("no error message", diagnose_catalog_error("", "user"))
@@ -68,8 +85,23 @@ class GetInstalledDetailsTest(unittest.TestCase):
         self.assertIsNone(err)
         self.assertEqual(rows, [
             {"app_id": "app.A", "name": "App A", "version": "1.0",
-             "origin": "flathub"}
+             "origin": "flathub", "arch": "", "branch": ""}
         ])
+
+    def test_parse_with_arch_branch_and_invalid_id(self):
+        mock_result = MagicMock()
+        mock_result.returncode = 0
+        mock_result.stdout = (
+            "org.a.B\tApp B\t1.0\tflathub\tx86_64\tstable\n"
+            "--bad\tBad\t1\tflathub\tx86_64\tstable\n")
+        mock_result.stderr = ""
+        with patch("flatpak_batch_installer.flatpak.run_flatpak",
+                   return_value=mock_result):
+            rows, err = get_installed_details("user")
+        self.assertIsNone(err)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["arch"], "x86_64")
+        self.assertEqual(rows[0]["branch"], "stable")
 
     def test_error_returned(self):
         """get_installed_details returns ([], error) on nonzero exit."""
@@ -89,7 +121,13 @@ class BuildUninstallCmdTest(unittest.TestCase):
     def test_user_scope(self):
         cmd = build_uninstall_cmd("user", ["org.a.B"])
         self.assertEqual(cmd, ["flatpak", "--user", "uninstall",
-                                "--assumeyes", "--noninteractive", "org.a.B"])
+                                "--assumeyes", "--noninteractive",
+                                "--", "org.a.B"])
+        self.assertNotIn("--delete-data", cmd)
+
+    def test_rejects_invalid_ids(self):
+        with self.assertRaises(ValueError):
+            build_uninstall_cmd("user", ["--assumeyes"])
 
     def test_system_scope(self):
         cmd = build_uninstall_cmd("system", ["org.a.B"])

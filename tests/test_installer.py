@@ -1,83 +1,99 @@
-"""Unit tests for flatpak_batch_installer.installer.stream_command."""
+"""Unit tests for flatpak_batch_installer.installer.stream_command.
 
-import subprocess
+These tests spawn real short-lived Python child processes instead of
+mocking Popen, so streaming timing, timeout and cancellation are verified
+against a real process group (no flatpak installation needed).
+"""
+
+import sys
+import threading
+import time
 import unittest
-from unittest.mock import MagicMock, patch
-
 
 from flatpak_batch_installer.installer import stream_command
 
 
+PY = sys.executable
+
+
 class StreamCommandTest(unittest.TestCase):
-    def test_stream_command_success(self):
-        """On success, on_line is called for each output line and 0 is returned."""
-        mock_proc = MagicMock()
-        mock_proc.stdout = iter(["line1\n", "line2\n"])
-        mock_proc.returncode = 0
-
-        def fake_wait(timeout):
-            pass
-
-        mock_proc.wait.side_effect = fake_wait
-
-        lines_received = []
-
-        with patch("flatpak_batch_installer.installer.subprocess.Popen",
-                   return_value=mock_proc):
-            rc = stream_command(["flatpak", "--version"],
-                                on_line=lines_received.append)
-
+    def test_success_streams_each_line(self):
+        lines = []
+        rc = stream_command(
+            [PY, "-u", "-c",
+             "print('line1'); print('line2')"],
+            on_line=lines.append,
+        )
         self.assertEqual(rc, 0)
-        self.assertEqual(len(lines_received), 2)
-        self.assertIn("line1", lines_received[0])
-        self.assertIn("line2", lines_received[1])
+        self.assertEqual(lines, ["line1", "line2"])
 
-    def test_stream_command_timeout(self):
-        """When communicate raises TimeoutExpired, returns 124 and reports timeout."""
-        mock_proc = MagicMock()
-        mock_proc.stdout = iter([])  # no output lines
-        mock_proc.returncode = -9
+    def test_returns_child_exit_code(self):
+        lines = []
+        rc = stream_command(
+            [PY, "-u", "-c", "print('out'); raise SystemExit(3)"],
+            on_line=lines.append,
+        )
+        self.assertEqual(rc, 3)
+        self.assertIn("out", lines)
 
-        call_count = [0]
+    def test_output_arrives_before_process_exit(self):
+        """stream_command must not buffer output until exit (B1/R-05)."""
+        stamps = []
 
-        def fake_wait(*args, **kwargs):
-            call_count[0] += 1
-            if call_count[0] == 1:
-                # First call includes timeout= kwarg — simulate timeout
-                raise subprocess.TimeoutExpired(cmd=["flatpak"], timeout=5)
-            # Second call (after kill) should succeed
+        def on_line(line):
+            stamps.append((line, time.monotonic()))
 
-        mock_proc.wait.side_effect = fake_wait
+        start = time.monotonic()
+        rc = stream_command(
+            [PY, "-u", "-c",
+             "import time; print('first', flush=True); time.sleep(0.5); "
+             "print('second', flush=True)"],
+            on_line=on_line,
+        )
+        elapsed = time.monotonic() - start
+        self.assertEqual(rc, 0)
+        self.assertEqual([line for line, _ in stamps], ["first", "second"])
+        first_at = stamps[0][1] - start
+        self.assertLess(first_at, elapsed - 0.2,
+                        f"first line arrived at {first_at:.3f}s of "
+                        f"{elapsed:.3f}s total")
 
-        lines_received = []
-
-        with patch("flatpak_batch_installer.installer.subprocess.Popen",
-                   return_value=mock_proc):
-            rc = stream_command(["flatpak", "install"],
-                                on_line=lines_received.append,
-                                timeout=5)
-
+    def test_timeout_kills_child_and_returns_124(self):
+        lines = []
+        start = time.monotonic()
+        rc = stream_command(
+            [PY, "-u", "-c", "import time; time.sleep(10)"],
+            on_line=lines.append,
+            timeout=0.3,
+            grace=0.2,
+        )
+        elapsed = time.monotonic() - start
         self.assertEqual(rc, 124)
-        # on_line must have been called with something mentioning "timed out"
-        self.assertTrue(
-            any("timed out" in line.lower() for line in lines_received),
-            f"Expected 'timed out' in lines: {lines_received}",
+        self.assertLess(elapsed, 4.0)
+        self.assertTrue(any("timed out" in line.lower() for line in lines))
+
+    def test_cancel_event_terminates_child_and_returns_130(self):
+        lines = []
+        cancel = threading.Event()
+        threading.Timer(0.15, cancel.set).start()
+        start = time.monotonic()
+        rc = stream_command(
+            [PY, "-u", "-c", "import time; time.sleep(10)"],
+            on_line=lines.append,
+            cancel_event=cancel,
+            grace=0.2,
         )
+        elapsed = time.monotonic() - start
+        self.assertEqual(rc, 130)
+        self.assertLess(elapsed, 4.0)
+        self.assertTrue(any("cancelled" in line.lower() for line in lines))
 
-    def test_stream_command_missing_executable(self):
-        """FileNotFoundError from Popen returns 127 and reports the error."""
-        lines_received = []
-
-        with patch("flatpak_batch_installer.installer.subprocess.Popen",
-                   side_effect=FileNotFoundError):
-            rc = stream_command(["flatpak", "--version"],
-                                on_line=lines_received.append)
-
-        self.assertEqual(rc, 127)
-        self.assertTrue(
-            any("not found" in line.lower() for line in lines_received),
-            f"Expected 'not found' in lines: {lines_received}",
-        )
+    def test_nonexistent_executable_returns_127(self):
+        lines = []
+        rc = stream_command(
+            ["/definitely/not/a/real/flatpak-binary"], on_line=lines.append)
+        self.assertEqual(127, rc)
+        self.assertTrue(any("not found" in line.lower() for line in lines))
 
 
 if __name__ == "__main__":

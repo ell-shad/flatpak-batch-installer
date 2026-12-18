@@ -137,6 +137,14 @@ chmod +x "$APPDIR/AppRun"
 
 # --- pack -------------------------------------------------------------------
 TOOL="$WORK/appimagetool.AppImage"
+# Pinned digests of the appimagetool continuous builds (update deliberately
+# when upgrading the tool; override with APPIMAGETOOL_SHA256 for a new arch).
+case "$ARCH" in
+  x86_64) DEFAULT_SHA256="e8c1169c4af66c3184d7ee110713d4be04befe671fa358e2c1591ee840553b03" ;;
+  aarch64) DEFAULT_SHA256="d6a061996de690434996c2a523eafedd0a23780aaf02d69ce364537e71607e94" ;;
+  *) DEFAULT_SHA256="" ;;
+esac
+EXPECTED_SHA256="${APPIMAGETOOL_SHA256:-$DEFAULT_SHA256}"
 if [ ! -x "$TOOL" ]; then
   URL="https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-${ARCH}.AppImage"
   if command -v curl >/dev/null; then
@@ -145,6 +153,12 @@ if [ ! -x "$TOOL" ]; then
     wget -O "$TOOL" "$URL"
   fi
   chmod +x "$TOOL"
+fi
+if [ -n "$EXPECTED_SHA256" ]; then
+  echo "$EXPECTED_SHA256  $TOOL" | sha256sum -c - || {
+    echo "appimagetool digest mismatch for $ARCH"; exit 1; }
+else
+  echo "WARNING: no pinned appimagetool digest for $ARCH (set APPIMAGETOOL_SHA256)"
 fi
 if "$TOOL" --version >/dev/null 2>&1; then
   RUNNER="$TOOL"
