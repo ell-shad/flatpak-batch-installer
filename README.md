@@ -1,3 +1,8 @@
+> **Notice: this Python repository is archived.**
+> The active project is the Rust + egui rewrite:
+> [ell-shad/flatpak-batch-installer-rs](https://github.com/ell-shad/flatpak-batch-installer-rs).
+> Python 0.8.0 remains available here for reference and rollback.
+
 ![Flatpak Batch Installer](assets/banner.png)
 
 [![CI](../../actions/workflows/ci.yml/badge.svg)](../../actions/workflows/ci.yml)
